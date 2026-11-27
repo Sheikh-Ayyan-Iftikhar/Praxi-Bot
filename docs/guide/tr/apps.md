@@ -33,6 +33,11 @@ Praxi'nin bot erişimi ve onay kuralları geçerlidir.
 Composio kartından oturumu kapatırsan botların Composio uygulamalarına erişimi
 duraklar. Uygulama ayarları ve hangi botların erişebildiği saklanır.
 
+## REST API'ler
+
+Üst çubuktaki **REST API'ler**'i seçerek OpenAPI belgesi yayımlayan herhangi bir web servisini
+bağlayabilir, işlemlerini bot bot açabilirsin. Bkz. [REST API bağlama](rest-apis.md).
+
 ## MCP sunucuları
 
 Doğrudan ve kendin yönettiğin bağlantılar için üst çubukta **MCP sunucuları**'na tıkla:

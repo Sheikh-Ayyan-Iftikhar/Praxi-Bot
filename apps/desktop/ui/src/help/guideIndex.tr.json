@@ -31,6 +31,7 @@
     "headings": [
       "Composio hesabını bağla",
       "Uygulamayı bağla ve yönet",
+      "REST API'ler",
       "MCP sunucuları",
       "MCP sunucusunun durumu",
       "Bağlantıları yönetmek ve oturumu kapatmak",
@@ -686,6 +687,19 @@
       "Sunucuyu işletme"
     ],
     "summary": "Bu rehber Praxi'yi ucuz bir Linux sunucuda her an açık bir sunucu olarak kurar. Örneğin Oracle Cloud"
+  },
+  {
+    "doc": "tr/rest-apis.md",
+    "title": "REST API bağlama (OpenAPI)",
+    "headings": [
+      "API bağla",
+      "İşlemleri bot başına aç",
+      "Hangi işlemler onay ister",
+      "Praxi neyi korur",
+      "Sınırlar ve bilinmesi gerekenler",
+      "HTTP API"
+    ],
+    "summary": "gerekmeden botların kullanabileceği araçlara dönüşebilir. Praxi'ye belgeyi, API'nin adresini ve"
   },
   {
     "doc": "tr/scheduled-tasks.md",

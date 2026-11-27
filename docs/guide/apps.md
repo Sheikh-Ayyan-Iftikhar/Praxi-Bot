@@ -34,6 +34,11 @@ Composio integration. Tool inputs and results pass through Composio.
 Use **Sign out of Composio** on the account card to suspend access to all
 Composio apps. Praxi keeps your app settings, including bot access.
 
+## REST APIs
+
+Choose **REST APIs** in the top bar to connect any web service that publishes an OpenAPI
+document, and turn on its operations bot by bot. See [Connect a REST API](rest-apis.md).
+
 ## MCP servers
 
 Choose **MCP servers** in the top bar for direct and self-managed connections:
