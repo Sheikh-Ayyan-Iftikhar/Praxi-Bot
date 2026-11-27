@@ -204,6 +204,25 @@ mod tests {
         set(0o700).unwrap();
     }
 
+    /// The installer's Node.js lives beside the release tree, not inside it: the daemon's
+    /// `WorkingDirectory` is `/opt/praxi`, and a program below it is refused as a planted file, so
+    /// `/opt/praxi/node/bin/npm` could never be run for a CLI install.
+    #[cfg(unix)]
+    #[test]
+    fn the_installers_node_runtime_is_not_inside_the_daemons_working_directory() {
+        let cwd = Path::new("/opt/praxi");
+        assert!(outside_working_dir(
+            Path::new("/opt/praxi-nodejs/lib/node_modules/npm/bin/npm-cli.js"),
+            cwd,
+            Some(Path::new("/var/lib/praxi"))
+        ));
+        assert!(!outside_working_dir(
+            Path::new("/opt/praxi/node/lib/node_modules/npm/bin/npm-cli.js"),
+            cwd,
+            Some(Path::new("/var/lib/praxi"))
+        ));
+    }
+
     /// systemd starts a service in `/` when no `WorkingDirectory` is set: nothing is "inside" it.
     #[cfg(unix)]
     #[test]
