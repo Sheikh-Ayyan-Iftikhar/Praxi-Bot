@@ -31,6 +31,7 @@ mod act;
 mod attach;
 #[cfg(test)]
 mod attach_tests;
+mod capture;
 mod pointer;
 #[cfg(test)]
 mod pointer_tests;
@@ -40,6 +41,7 @@ mod recover;
 mod reopen_tests;
 mod sideband;
 pub use act::{can_egress as act_can_egress, summary as act_summary};
+pub use capture::BROWSER_CAPTURE_SECRET;
 pub use profiles::{BrowserProfiles, ProfileStatus};
 pub use recover::{RECOVERY_CLOSE, RECOVERY_OPEN, split_recovery};
 pub use sideband::{Sideband, note_screenshot, take as take_sideband};
@@ -230,6 +232,18 @@ pub trait BrowserDriver: Send + Sync {
         accept: &(dyn Fn(Option<String>) -> bool + Send + Sync),
     ) -> Result<String, String> {
         let _ = (r, text, accept);
+        Err(NO_SECRET_FILL.into())
+    }
+    /// Read the value of an element for `browser_capture_secret`, but only while the origins
+    /// of the frame that holds it and of the top-level page (read from the browser, twice)
+    /// satisfy `accept`. The element stays masked in later snapshots. Backends that cannot
+    /// do this refuse, so no value is ever read through them.
+    async fn read_value(
+        &self,
+        target: browser_cdp::ReadTarget<'_>,
+        accept: &(dyn Fn(Option<String>, Option<String>) -> bool + Send + Sync),
+    ) -> Result<browser_cdp::ReadValue, String> {
+        let _ = (target, accept);
         Err(NO_SECRET_FILL.into())
     }
     /// Choose option `value` in select `r`.
@@ -1335,6 +1349,16 @@ impl BrowserDriver for CdpDriver {
         render_action(&acted)
     }
 
+    async fn read_value(
+        &self,
+        target: browser_cdp::ReadTarget<'_>,
+        accept: &(dyn Fn(Option<String>, Option<String>) -> bool + Send + Sync),
+    ) -> Result<browser_cdp::ReadValue, String> {
+        with_session!(self, None, false, |sess| {
+            sess.page.read_value(target, accept).await
+        })
+    }
+
     async fn select(&self, r: &str, value: &str) -> Result<String, String> {
         let acted = with_session!(self, None, |sess| {
             sess.page
@@ -1738,6 +1762,7 @@ enum Op {
     Eval,
     Act,
     Handover,
+    Capture,
     Pointer,
     Attach,
 }
@@ -2227,6 +2252,21 @@ fn tools_with_pool(
             ),
         ),
         (
+            Op::Capture,
+            spec(
+                BROWSER_CAPTURE_SECRET,
+                "Keep a value the page shows (an API key, token or app password) WITHOUT seeing it: Praxi reads the element and stores the value in the vault for this site and you. You get only a secret name, to type later with browser_fill `secret` on that site. Give `name` and exactly one of `ref` (from browser_snapshot, frames included) or `selector` (CSS, top page only); `label` ties it to one of your accounts there. One https site only; the page then hides the value until you leave it. The owner is asked unless your access level lets you act alone. Example: {\"ref\":\"e14\",\"name\":\"api-key\"}",
+                json!({"type":"object","properties":{
+                    "ref":ref_prop,
+                    "selector":{"type":"string","description":"CSS selector of the element, in the top page (use ref for anything inside a frame)."},
+                    "name":{"type":"string","description":"What the value is: 1 to 16 letters, digits or '-' (api-key, token)."},
+                    "label":{"type":"string","description":"Tag of the account on this site it belongs to (1 to 16 letters, digits or '-')."}
+                },"required":["name"]}),
+                Effect::Write,
+                b,
+            ),
+        ),
+        (
             Op::Act,
             spec(
                 "browser_act",
@@ -2666,6 +2706,18 @@ impl BrowserTool {
         action: &str,
         label: String,
     ) -> Result<ActionPermit, ToolError> {
+        self.gate_on(run_id, action, label, None).await
+    }
+
+    /// [`Self::gate`] for an action on the element `target` (a ref). Filling an ordinary form
+    /// field is not an attempt at a CAPTCHA that happens to be on the page.
+    async fn gate_on(
+        &self,
+        run_id: &str,
+        action: &str,
+        label: String,
+        target: Option<&str>,
+    ) -> Result<ActionPermit, ToolError> {
         let permit = if let Some(gate) = self.shared.control.as_ref() {
             let request = ControlRequest {
                 run_id: run_id.to_owned(),
@@ -2725,7 +2777,7 @@ impl BrowserTool {
                 .await
                 .and_then(|u| origin_of(&u));
             crate::handover::handover_hub()
-                .captcha_action(run_id, origin.as_deref(), &snapshot)
+                .captcha_action(run_id, origin.as_deref(), &snapshot, target)
                 .map_err(exec_err)?;
         }
         Ok(permit)
@@ -2925,7 +2977,9 @@ impl BrowserTool {
             }
             Op::Click => {
                 let i: RefIn = parse(input)?;
-                let permit = self.gate(run_id, "click", i.r#ref.clone()).await?;
+                let permit = self
+                    .gate_on(run_id, "click", i.r#ref.clone(), Some(i.r#ref.as_str()))
+                    .await?;
                 if permit.needs_observation()
                     || self
                         .shared
@@ -2964,7 +3018,9 @@ impl BrowserTool {
             Op::Fill => {
                 let what = source(&input, "text")?;
                 let i: FillIn = parse(input)?;
-                let permit = self.gate(run_id, "type", i.r#ref.clone()).await?;
+                let permit = self
+                    .gate_on(run_id, "type", i.r#ref.clone(), Some(i.r#ref.as_str()))
+                    .await?;
                 if permit.needs_observation()
                     || self
                         .shared
@@ -3016,7 +3072,9 @@ impl BrowserTool {
             }
             Op::Select => {
                 let i: SelectIn = parse(input)?;
-                let permit = self.gate(run_id, "click", i.r#ref.clone()).await?;
+                let permit = self
+                    .gate_on(run_id, "click", i.r#ref.clone(), Some(i.r#ref.as_str()))
+                    .await?;
                 if permit.needs_observation()
                     || self
                         .shared
@@ -3128,7 +3186,9 @@ impl BrowserTool {
             }
             Op::Hover => {
                 let i: HoverIn = parse(input)?;
-                let permit = self.gate(run_id, "hover", i.r#ref.clone()).await?;
+                let permit = self
+                    .gate_on(run_id, "hover", i.r#ref.clone(), Some(i.r#ref.as_str()))
+                    .await?;
                 if let Some(fresh) = self.discard_if_stale(&permit, &d).await? {
                     return Ok(fresh);
                 }
@@ -3282,6 +3342,11 @@ impl BrowserTool {
             Op::Act => return self.run_act(run_id, input, bot).await,
             Op::Handover => {
                 return Err(exec_err("browser_handover runs through the handover path"));
+            }
+            Op::Capture => {
+                return Err(exec_err(
+                    "browser_capture_secret runs through the capture path",
+                ));
             }
             Op::Eval => {
                 let i: EvalIn = parse(input)?;
@@ -3533,6 +3598,7 @@ impl BrowserTool {
                 | Op::Wait
                 | Op::Tabs
                 | Op::Handover
+                | Op::Capture
                 | Op::Eval
         ) {
             let shared = self.select_shared(ctx).ok()?;
@@ -3629,6 +3695,9 @@ impl BrowserTool {
         if self.op == Op::Act {
             return self.act_details(ctx, input).await.map(Some);
         }
+        if self.op == Op::Capture {
+            return self.capture_details(ctx, input).await.map(Some);
+        }
         let Some((name, target, grant)) = self.secret_fill_facts(ctx, input).await? else {
             return Ok(None);
         };
@@ -3700,6 +3769,9 @@ impl BrowserTool {
         crate::handover::handover_hub().remember_browser(&ctx.run_id, &shared.driver);
         if self.op == Op::Handover {
             return self.handover(ctx, &shared, &input).await;
+        }
+        if self.op == Op::Capture {
+            return self.capture(ctx, &shared, &input).await;
         }
         let selected = BrowserTool {
             spec: self.spec.clone(),
@@ -3801,6 +3873,9 @@ impl Tool for BrowserTool {
     /// permissive the policy, preset, grants or read shortcuts are.
     fn always_ask_for(&self, input: &Value) -> bool {
         (self.op == Op::Fill && names_a_secret(input))
+            // Keeping a page's value in the vault is the owner's decision (the Full level
+            // waives it in the approval gate, never here).
+            || self.op == Op::Capture
             // The owner's own browser holds their signed-in sessions: every attach is confirmed.
             || (self.op == Op::Attach && attach::attaches(input))
     }
@@ -3875,6 +3950,10 @@ pub(crate) mod fake {
         #[allow(clippy::option_option)]
         // outer: "override set", inner: the reported origin
         pub origin_at_insert: PMutex<Option<Option<String>>>,
+        /// What `read_value` finds: `ref:<ref>` or `sel:<css>` to (value, frame origin, top origin).
+        #[allow(clippy::type_complexity)] // a test table, flat on purpose
+        pub reads:
+            PMutex<std::collections::HashMap<String, (String, Option<String>, Option<String>)>>,
         /// What actually reached the page through `fill_secret`.
         pub typed_secrets: PMutex<Vec<String>>,
         /// The raw (pre-scrub) text `fill_secret` produced.
@@ -4001,6 +4080,34 @@ pub(crate) mod fake {
                 .get(r)
                 .cloned()
                 .ok_or_else(|| format!("unknown ref {r}"))
+        }
+        async fn read_value(
+            &self,
+            target: browser_cdp::ReadTarget<'_>,
+            accept: &(dyn Fn(Option<String>, Option<String>) -> bool + Send + Sync),
+        ) -> Result<browser_cdp::ReadValue, String> {
+            let key = match target {
+                browser_cdp::ReadTarget::Ref(r) => format!("ref:{r}"),
+                browser_cdp::ReadTarget::Selector(s) => format!("sel:{s}"),
+            };
+            // The call log never carries the value.
+            self.rec(&format!("read_value:{key}"))?;
+            let (value, frame, top) = self
+                .reads
+                .lock()
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| format!("no element for {key}"))?;
+            if !accept(frame.clone(), top.clone()) {
+                return Err("refused: not a site that may keep the value; nothing was read".into());
+            }
+            Ok(browser_cdp::ReadValue {
+                value,
+                name: "API key".into(),
+                role: "textbox".into(),
+                frame_origin: frame,
+                top_origin: top,
+            })
         }
         async fn fill_secret(
             &self,

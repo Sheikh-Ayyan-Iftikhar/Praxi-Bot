@@ -42,6 +42,7 @@ pub mod script;
 pub mod secret_request;
 pub mod selfcheck;
 pub mod shell;
+pub mod site_ledger;
 mod util;
 pub mod wait;
 pub mod workspace;
@@ -73,7 +74,10 @@ pub use bots::{
     BOT_PRESETS, BOT_TOOL_NAMES, BotCaller, BotChange, BotHost, BotPreview, BotRequest, BotView,
     FieldChange,
 };
-pub use browser::{BrowserDriver, BrowserSettings, CdpDriver, Wait, act_can_egress, act_summary};
+pub use browser::{
+    BROWSER_CAPTURE_SECRET, BrowserDriver, BrowserSettings, CdpDriver, Wait, act_can_egress,
+    act_summary,
+};
 pub use checkpoint::{
     ChangeKind, Checkpoint, CheckpointEntry, CheckpointStore, DiffOmittedReason, FileChange,
     MAX_DIFF_FILE_BYTES, MAX_DIFF_RUN_BYTES, RestoreAction, RestorePreviewEntry, RestoreReport,
@@ -102,6 +106,7 @@ pub use script::{
 pub use secret_request::{
     Fields as SecretFields, SECRET_REQUEST, SECRET_REQUEST_CARD_KIND, SecretCard, entry_names,
 };
+pub use site_ledger::{SITE_LEDGER, SiteLedger, SiteState, site_ledger_tool};
 
 pub use connector_email;
 pub use web_tools;
@@ -322,13 +327,19 @@ pub fn build_builtin_tools(cfg: BuiltinConfig, registry: &ToolRegistry) -> Vec<A
     }
     if let Some(secrets) = &cfg.fill_secrets {
         all.push(fill_secret::secrets_list_tool(Arc::clone(secrets)));
-        all.push(account_register::account_register_tool_with_mail(
+        let ledger = Arc::new(site_ledger::SiteLedger::new(&cfg.data_dir));
+        all.push(account_register::account_register_tool_with_ledger(
             Arc::clone(secrets),
             cfg.account_register,
             Arc::clone(&mail),
+            Some(Arc::clone(&ledger)),
         ));
         all.push(account_register::account_list_tool(Arc::clone(secrets)));
         all.push(account_register::account_discard_tool(Arc::clone(secrets)));
+        all.push(site_ledger::site_ledger_tool(
+            ledger,
+            Some(Arc::clone(secrets)),
+        ));
         if cfg.secret_requests {
             all.push(secret_request::secret_request_tool(Arc::clone(secrets)));
         }
@@ -506,8 +517,9 @@ mod tests {
         }
         println!("schema-bytes total {total} over {} tools", rows.len());
         // Loose ceiling so a runaway description is noticed; not a target. Raised from 24 000
-        // when `shell_interactive` (about 1.9 KB) joined a list that was already near it.
-        assert!(total < 26_000, "tool list grew to {total} bytes");
+        // when `shell_interactive` (about 1.9 KB) joined a list that was already near it, and
+        // from 26 000 when `browser_capture_secret` (about 1 KB) did.
+        assert!(total < 27_500, "tool list grew to {total} bytes");
     }
 
     #[test]
@@ -650,6 +662,7 @@ mod tests {
             ("browser_tabs", W, B),
             ("browser_screenshot", R, B),
             ("browser_handover", R, Me),
+            ("browser_capture_secret", W, B),
             ("browser_pointer", W, B),
             ("browser_attach", W, B),
             ("browser_eval", W, Sc),
@@ -1301,7 +1314,7 @@ mod tests {
         cfg.browser = Some(Arc::new(browser::fake::FakeBrowser::default()));
         cfg.email = Some(connector.clone());
         let added = register_builtin_tools(&reg, cfg);
-        assert_eq!(added, 44 + 8 + 2 + 2 + 1 + 1 + 1);
+        assert_eq!(added, 44 + 8 + 2 + 2 + 1 + 1 + 1 + 1);
 
         // Verification of email tools and their effects
         let send_tool = reg

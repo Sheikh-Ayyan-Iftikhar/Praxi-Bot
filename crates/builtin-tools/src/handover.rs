@@ -332,6 +332,77 @@ pub fn detect(snapshot: &str) -> Option<Challenge> {
     None
 }
 
+/// Whether one snapshot line is itself part of a CAPTCHA: its prompt, its widget (not the
+/// passive badge) or a puzzle marker.
+fn challenge_line(line: &str) -> bool {
+    let low = line.to_lowercase();
+    let (_, role, name) = parts(line);
+    let name_low = name.to_lowercase();
+    let widget = CAPTCHA_WIDGETS.iter().any(|m| low.contains(m));
+    let passive = widget
+        && (CAPTCHA_PASSIVE.iter().any(|m| low.contains(m))
+            || (role.eq_ignore_ascii_case("iframe")
+                && CAPTCHA_WIDGETS.iter().any(|m| name_low.trim() == *m)));
+    CAPTCHA_STRONG.iter().any(|m| low.contains(m))
+        || CAPTCHA_HARD.iter().any(|m| low.contains(m))
+        || (widget && !passive)
+}
+
+/// Leading spaces of a snapshot line: its depth in the page tree.
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// A ref as the model may write it (`e3`, `@e3`, `[e3]`).
+fn bare_ref(r: &str) -> &str {
+    r.trim().trim_start_matches('@').trim_matches(['[', ']'])
+}
+
+/// How an action's target relates to the CAPTCHA on a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// An element of the check (its prompt, widget or anything inside the widget).
+    Challenge,
+    /// An ordinary element of the page: a form field, a button, a link.
+    Ordinary,
+    /// Not known (no ref, a ref the snapshot does not show): treated as the check.
+    Unknown,
+}
+
+/// Where `target` (a ref) sits on the page `snapshot` shows.
+fn classify_target(snapshot: &str, target: Option<&str>) -> Target {
+    let Some(want) = target.map(bare_ref).filter(|r| !r.is_empty()) else {
+        return Target::Unknown;
+    };
+    let lines: Vec<&str> = snapshot.lines().collect();
+    let mut found = false;
+    let mut in_challenge_below: Option<usize> = None;
+    for line in &lines {
+        // Leaving the subtree of a challenge line.
+        if let Some(depth) = in_challenge_below
+            && indent(line) <= depth
+        {
+            in_challenge_below = None;
+        }
+        let is_target = parts(line).0.as_deref() == Some(want);
+        let challenge = in_challenge_below.is_some() || challenge_line(line);
+        if challenge_line(line) && in_challenge_below.is_none() {
+            in_challenge_below = Some(indent(line));
+        }
+        if is_target {
+            if challenge {
+                return Target::Challenge;
+            }
+            found = true;
+        }
+    }
+    if found {
+        Target::Ordinary
+    } else {
+        Target::Unknown
+    }
+}
+
 /// The notice appended to a snapshot that shows `challenge`; `seen` counts the
 /// looks at a CAPTCHA so far (this one included). Written by the daemon.
 #[must_use]
@@ -340,7 +411,7 @@ pub fn notice(challenge: &Challenge, seen: u32) -> String {
         Challenge::Captcha { hard } if !*hard && seen <= CAPTCHA_OWN_ATTEMPTS => format!(
             "[Praxi notice] This page shows a CAPTCHA (a check that wants proof of a human). If you can see images and it is a simple one (an \"I'm not a robot\" checkbox or an easy picture or text puzzle) you may try it yourself, as an ordinary user would: attempt {seen} of {CAPTCHA_OWN_ATTEMPTS}. Never use a solving service or tricks. If it does not work, or you cannot see images, call browser_handover with kind \"captcha\"."
         ),
-        Challenge::Captcha { .. } => "[Praxi notice] This page shows a CAPTCHA you must not try to solve yourself (it is a behavioural or picture puzzle, or your own attempts are used up). Call browser_handover with kind \"captcha\" now: the owner takes control, solves it, and the run continues.".to_owned(),
+        Challenge::Captcha { .. } => "[Praxi notice] This page shows a CAPTCHA you must not try to solve yourself (it is a behavioural or picture puzzle, or your own attempts are used up). Do not act on the check itself; ordinary form fields can still be filled in. Call browser_handover with kind \"captcha\" now: the owner takes control, solves it, and the run continues.".to_owned(),
         Challenge::Code { field } => format!(
             "[Praxi notice] This page asks for a one-time code (2FA){}. Do NOT ask the owner to type the code in chat and do not guess one: call browser_handover with kind \"code\". The owner enters it in a private card and Praxi types it into the page; you never see it.",
             field
@@ -526,6 +597,13 @@ impl HandoverHub {
 
     /// Admit one own action on the page at `origin`, never an unbounded batch or a third attempt.
     ///
+    /// `target` is the ref the action acts on. Filling in the ordinary fields of a form, or
+    /// clicking its ordinary buttons, is not an attempt at the check: it costs nothing and is
+    /// never refused, even when the form embeds a CAPTCHA (a sign-up form with an hCaptcha
+    /// iframe can still be filled in before the owner is asked to solve it). Only an action on
+    /// an element of the check itself, or on a target the snapshot does not show (a key press,
+    /// a point on the screen), is counted.
+    ///
     /// # Errors
     /// Refuses hard challenges and actions after the second own attempt at this site.
     pub fn captcha_action(
@@ -533,13 +611,17 @@ impl HandoverHub {
         run_id: &str,
         origin: Option<&str>,
         snapshot: &str,
+        target: Option<&str>,
     ) -> Result<(), String> {
         if let Some(Challenge::Captcha { hard }) = detect(snapshot) {
+            if classify_target(snapshot, target) == Target::Ordinary {
+                return Ok(());
+            }
             let key = site_key(origin);
             return self.with_budget(run_id, |b| {
                 let n = b.attempts.entry(key).or_default();
                 if hard || *n >= CAPTCHA_OWN_ATTEMPTS {
-                    return Err("CAPTCHA own attempts exhausted: hand over with browser_handover(kind: captcha) before any further browser action".to_owned());
+                    return Err("CAPTCHA own attempts exhausted: hand over with browser_handover(kind: captcha) before any further browser action on the check itself (ordinary form fields can still be filled)".to_owned());
                 }
                 *n += 1;
                 Ok(())
@@ -597,6 +679,16 @@ impl HandoverHub {
             .snapshot(false)
             .await
             .is_ok_and(|snap| matches!(detect(&snap), Some(Challenge::Captcha { .. })))
+    }
+
+    /// Treat the page `driver` shows as holding a secret in the clear (a value captured from
+    /// it): visual observations are withheld until the page navigates.
+    pub(crate) async fn latch_visible_secret(&self, driver: &Arc<dyn BrowserDriver>) {
+        let epoch = driver.capture_epoch().await.unwrap_or_default();
+        self.captures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((Arc::downgrade(driver), epoch));
     }
 
     /// Whether any browser holds a freshly typed code on its page right now.

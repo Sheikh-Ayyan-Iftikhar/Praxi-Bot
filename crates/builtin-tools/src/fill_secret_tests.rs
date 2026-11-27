@@ -691,6 +691,7 @@ async fn another_bots_account_is_not_typed_into_a_desktop_program() {
             email_account: None,
             bot_id: "bot-a",
             note: None,
+            label: None,
             password_len: 20,
             symbols: true,
         })
@@ -814,6 +815,7 @@ async fn another_bots_account_is_not_typed() {
             email_account: None,
             bot_id: "bot-a",
             note: None,
+            label: None,
             password_len: 20,
             symbols: true,
         })

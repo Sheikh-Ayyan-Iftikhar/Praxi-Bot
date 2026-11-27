@@ -10,6 +10,7 @@ use crate::browser::Wait;
 
 /// Local "pages": the snapshot text a driver shows.
 const RECAPTCHA_PAGE: &str = "# Sign up (https://shop.example/signup)\n  [e1] textbox \"Email\"\n  iframe \"reCAPTCHA\"\n    [e2] checkbox \"I'm not a robot\"\n  [e3] button \"Create account\"";
+const HCAPTCHA_FORM: &str = "# Sign up (https://shop.example/signup)\n  [e1] textbox \"Email\"\n  [e2] textbox \"Website\"\n  iframe \"Widget containing checkbox for hCaptcha security challenge\"\n    [e3] checkbox \"I am human\"\n  [e4] button \"Create account\"";
 const V3_PAGE: &str = "# Contact (https://shop.example/contact)\n  [e1] textbox \"Email\"\n  [e2] button \"Send\"\n  iframe \"reCAPTCHA\"\n  text \"This site is protected by reCAPTCHA and the Google Privacy Policy and Terms of Service apply.\"";
 const HOLD_PAGE: &str = "# Just a moment (https://shop.example/x)\n  text \"Verify you are human\"\n  [e4] button \"Press & hold\"";
 const TILES_PAGE: &str = "# Check (https://shop.example/x)\n  text \"hCaptcha\"\n  text \"Select all images with a bus\"";
@@ -208,7 +209,10 @@ fn own_captcha_attempts_are_capped_at_two_then_the_notice_says_hand_over() {
     let c = Challenge::Captcha { hard: false };
     let site = Some("https://shop.example");
     let spent: Vec<bool> = (0..3)
-        .map(|_| hub.captcha_action("run-cap", site, RECAPTCHA_PAGE).is_ok())
+        .map(|_| {
+            hub.captcha_action("run-cap", site, RECAPTCHA_PAGE, None)
+                .is_ok()
+        })
         .collect();
     assert_eq!(spent, [true, true, false]);
     assert_eq!(hub.next_captcha_attempt("run-cap", site), 3);
@@ -226,6 +230,84 @@ fn own_captcha_attempts_are_capped_at_two_then_the_notice_says_hand_over() {
     assert!(notice(&Challenge::Captcha { hard: true }, 1).contains("must not try"));
     hub.forget("run-cap");
     assert_eq!(hub.next_captcha_attempt("run-cap", site), 1);
+}
+
+#[test]
+fn filling_ordinary_fields_is_not_an_attempt_at_the_captcha_on_the_page() {
+    let hub = HandoverHub::default();
+    let site = Some("https://shop.example");
+    // A form that embeds an hCaptcha (a hard check): the fields and the submit button are free,
+    // however many times, while the check itself is refused at once.
+    for r in ["e1", "e2", "@e1", "[e2]", "e4", "e1", "e2", "e1"] {
+        assert!(
+            hub.captcha_action("run-form", site, HCAPTCHA_FORM, Some(r))
+                .is_ok(),
+            "{r}"
+        );
+    }
+    assert!(
+        hub.captcha_action("run-form", site, HCAPTCHA_FORM, Some("e3"))
+            .is_err()
+    );
+    // No ref (a key press, a point on the screen) and a ref the page does not show are the
+    // check as far as the daemon can tell.
+    assert!(
+        hub.captcha_action("run-form", site, HCAPTCHA_FORM, None)
+            .is_err()
+    );
+    assert!(
+        hub.captcha_action("run-form", site, HCAPTCHA_FORM, Some("e99"))
+            .is_err()
+    );
+    // A soft check keeps its two own attempts, and the form fields do not spend them.
+    for r in ["e1", "e1", "e1", "e3"] {
+        assert!(
+            hub.captcha_action("run-soft", site, RECAPTCHA_PAGE, Some(r))
+                .is_ok(),
+            "{r}"
+        );
+    }
+    for ok in [true, true, false] {
+        let r = hub.captcha_action("run-soft", site, RECAPTCHA_PAGE, Some("e2"));
+        assert_eq!(r.is_ok(), ok, "{r:?}");
+    }
+    assert_eq!(hub.next_captcha_attempt("run-soft", site), 3);
+    // The fields of a form stay free after the check is used up, too.
+    assert!(
+        hub.captcha_action("run-soft", site, RECAPTCHA_PAGE, Some("e1"))
+            .is_ok()
+    );
+    // A press-and-hold button is part of the check, not an ordinary button.
+    assert!(
+        hub.captcha_action("run-hold", site, HOLD_PAGE, Some("e4"))
+            .is_err()
+    );
+    // A page with no check never refuses anything.
+    assert!(
+        hub.captcha_action("run-none", site, LOGIN_PAGE, Some("e9"))
+            .is_ok()
+    );
+    for run in ["run-form", "run-soft", "run-hold", "run-none"] {
+        hub.forget(run);
+    }
+}
+
+#[tokio::test]
+async fn a_form_with_an_embedded_check_can_be_filled_through_the_tools() {
+    let page = Page::new(HCAPTCHA_FORM, "https://shop.example/signup");
+    let fill = tool(&page, "browser_fill");
+    let click = tool(&page, "browser_click");
+    let context = ctx("regression-form");
+    for r in ["e1", "e2", "e1"] {
+        fill.call(&context, json!({"ref": r, "text": "hello"}))
+            .await
+            .unwrap_or_else(|e| panic!("{r}: {e}"));
+    }
+    click.call(&context, json!({"ref":"e4"})).await.unwrap();
+    // Touching the hard check itself is refused and points to the hand-over.
+    let err = click.call(&context, json!({"ref":"e3"})).await.unwrap_err();
+    assert!(err.to_string().contains("browser_handover"), "{err}");
+    handover_hub().forget(&context.run_id);
 }
 
 #[tokio::test]
