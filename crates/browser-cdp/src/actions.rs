@@ -826,6 +826,11 @@ impl Page {
                     .into(),
             ));
         }
+        // Latched BEFORE the element is read: from here on no snapshot shows the value and
+        // no picture is taken until the page navigates, even when the read below fails or
+        // a snapshot runs at the same moment. Masked by backend id (a selector hit has no session).
+        self.shared
+            .latch_secret(nav, (e.session_id.clone(), e.backend_id));
         let read = self
             .call_on(
                 &e,
@@ -834,7 +839,13 @@ impl Page {
             )
             .await?;
         let second = self.frame_identity(&e).await?;
-        if second != first || self.shared.nav_gen.load(Ordering::SeqCst) != nav {
+        // The top page is read again too: the value stays bound to the origin it was read on.
+        let top_after = self.top_origin().await;
+        if second != first
+            || top_after != top
+            || self.shared.nav_gen.load(Ordering::SeqCst) != nav
+            || !accept(second.origin.clone(), top_after)
+        {
             return Err(Error::Element(
                 "the page changed while the value was read; nothing was kept".into(),
             ));
@@ -844,10 +855,6 @@ impl Page {
                 "the element is no longer on the page; nothing was read".into(),
             ));
         };
-        // The value is on the page in the clear: mask it in later snapshots and hold back the
-        // live view's pictures until the page navigates.
-        self.shared
-            .latch_secret(nav, (e.session_id.clone(), e.backend_id));
         Ok(ReadValue {
             value,
             name: e.name.clone(),

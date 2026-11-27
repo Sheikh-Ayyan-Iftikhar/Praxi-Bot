@@ -35,6 +35,8 @@ pub const SITE_LEDGER: &str = "site_ledger";
 
 /// Most sites one bot may keep.
 const MAX_SITES: usize = 5000;
+/// Largest ledger file read back: 5000 sites of capped fields are about 2 MiB at most.
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Entries shown per `list` page.
 const PAGE: usize = 40;
 const NOTE_CAP: usize = 200;
@@ -114,6 +116,36 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Make `dir` (and parents) when missing; on unix the ledger directory is owner-only (0700),
+/// also when an earlier version made it wider.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// A ledger file an earlier version left readable by others becomes owner-only (best effort).
+#[cfg(unix)]
+fn tighten(path: &Path, meta: &std::fs::Metadata) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if meta.permissions().mode() & 0o077 != 0 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 /// The per-bot site files under one data directory.
 pub struct SiteLedger {
     dir: PathBuf,
@@ -144,26 +176,77 @@ impl SiteLedger {
     }
 
     fn load(&self, bot: &str) -> Result<File, ToolError> {
-        match std::fs::read(self.path(bot)?) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
-                ToolError::Execution("the site ledger file is damaged; ask the owner".into())
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(File::default()),
-            Err(_) => Err(ToolError::Execution(
-                "the site ledger cannot be read".into(),
-            )),
+        use std::io::Read as _;
+        let path = self.path(bot)?;
+        let unreadable = || ToolError::Execution("the site ledger cannot be read".into());
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(File::default()),
+            Err(_) => return Err(unreadable()),
+        };
+        let too_big = || {
+            ToolError::Execution(
+                "the site ledger file is far larger than a ledger can be; ask the owner".into(),
+            )
+        };
+        // Refuse by size before reading, and cap the read itself (the file may grow meanwhile).
+        let meta = file.metadata().map_err(|_| unreadable())?;
+        if meta.len() > MAX_FILE_BYTES {
+            return Err(too_big());
         }
+        #[cfg(unix)]
+        tighten(&path, &meta);
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| unreadable())?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(too_big());
+        }
+        let ledger: File = serde_json::from_slice(&bytes).map_err(|_| {
+            ToolError::Execution("the site ledger file is damaged; ask the owner".into())
+        })?;
+        if ledger.sites.len() > MAX_SITES {
+            return Err(ToolError::Execution(
+                "the site ledger file holds more sites than a ledger can; ask the owner".into(),
+            ));
+        }
+        Ok(ledger)
     }
 
+    /// Write the file atomically and for the owner only: a temp file made with mode 0600 in a
+    /// directory of mode 0700 (unix), flushed to disk, then renamed over the ledger. On
+    /// Windows the data directory sits in the user's profile, whose ACL already admits only
+    /// that user (and administrators); no wider ACL is set here.
     fn save(&self, bot: &str, file: &File) -> Result<(), ToolError> {
+        use std::io::Write as _;
         let path = self.path(bot)?;
         let fail = |_| ToolError::Execution("the site ledger cannot be written".into());
-        std::fs::create_dir_all(&self.dir).map_err(fail)?;
+        create_private_dir(&self.dir).map_err(fail)?;
         let bytes = serde_json::to_vec_pretty(file)
             .map_err(|_| ToolError::Execution("the site ledger cannot be written".into()))?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes).map_err(fail)?;
-        std::fs::rename(&tmp, path).map_err(fail)
+        let mut options = std::fs::OpenOptions::new();
+        // A temp file left by a crash is removed first: the mode below only applies to a file
+        // this call creates, and a stale one must not carry its own mode into the ledger.
+        let _ = std::fs::remove_file(&tmp);
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut out = options.open(&tmp).map_err(fail)?;
+        out.write_all(&bytes).map_err(fail)?;
+        out.sync_all().map_err(fail)?;
+        drop(out);
+        std::fs::rename(&tmp, &path).map_err(fail)?;
+        // The rename itself reaches the disk only once the directory is flushed.
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(&self.dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 
     /// Record that `account` was just created on `site`, unless the ledger already holds a
@@ -436,7 +519,7 @@ impl SiteLedgerTool {
                 .cmp(&a.updated_at_ms)
                 .then(a.site.cmp(&b.site))
         });
-        let offset = i.offset.unwrap_or(0);
+        let offset = i.offset.unwrap_or(0).min(rows.len());
         for e in rows.iter().skip(offset).take(PAGE) {
             out.push_str(&line(e));
             out.push('\n');
@@ -631,7 +714,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            out.contains("no entry") && out.contains("login/example.com-botaaaa1"),
+            out.contains("no entry") && out.contains("login/example.com-kq5s3tajfu"),
             "{out}"
         );
         assert!(out.contains("already have an account"), "{out}");
@@ -649,14 +732,14 @@ mod tests {
         );
         // `account` must be one of the bot's own accounts on that very site.
         assert!(
-            run(&tool, "bot-aaaa-1111", json!({"action":"set","site":"other.example","state":"account_created","account":"login/example.com-botaaaa1"}))
+            run(&tool, "bot-aaaa-1111", json!({"action":"set","site":"other.example","state":"account_created","account":"login/example.com-kq5s3tajfu"}))
                 .await
                 .is_err()
         );
-        let ok = run(&tool, "bot-aaaa-1111", json!({"action":"set","site":"example.com","state":"account_created","account":"login/example.com-botaaaa1"}))
+        let ok = run(&tool, "bot-aaaa-1111", json!({"action":"set","site":"example.com","state":"account_created","account":"login/example.com-kq5s3tajfu"}))
             .await
             .unwrap();
-        assert!(ok.contains("account login/example.com-botaaaa1"), "{ok}");
+        assert!(ok.contains("account login/example.com-kq5s3tajfu"), "{ok}");
         // The helper the sign-up tool uses never downgrades a later state.
         run(&tool, "bot-aaaa-1111", json!({"action":"set","site":"example.com","state":"done","evidence_url":"https://example.com/me"}))
             .await
@@ -664,7 +747,7 @@ mod tests {
         ledger.note_account_created(
             "bot-aaaa-1111",
             "https://example.com",
-            "login/example.com-botaaaa1",
+            "login/example.com-kq5s3tajfu",
         );
         let list = run(
             &tool,
@@ -743,6 +826,115 @@ mod tests {
             assert!(
                 run(&tool, bad, json!({"action":"list"})).await.is_err(),
                 "{bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_ledger_file_and_its_directory_are_for_the_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, ledger, _, tool) = rig();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        run(
+            &tool,
+            "bot-a",
+            json!({"action":"set","site":"example.com","state":"candidate"}),
+        )
+        .await
+        .unwrap();
+        let sub = dir.path().join("site-ledger");
+        let file = sub.join("bot-a.json");
+        assert_eq!(mode(&sub), 0o700);
+        assert_eq!(mode(&file), 0o600);
+        assert!(!sub.join("bot-a.json.tmp").exists());
+        // A file or directory an earlier version left wide open is closed again.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ledger.load("bot-a").unwrap();
+        assert_eq!(mode(&file), 0o600);
+        run(
+            &tool,
+            "bot-a",
+            json!({"action":"set","site":"other.example","state":"candidate"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mode(&sub), 0o700);
+        assert_eq!(mode(&file), 0o600);
+        // A temp file left by a crash is rewritten with the same mode.
+        std::fs::write(sub.join("bot-a.json.tmp"), "x").unwrap();
+        std::fs::set_permissions(
+            sub.join("bot-a.json.tmp"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        run(
+            &tool,
+            "bot-a",
+            json!({"action":"set","site":"third.example","state":"candidate"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mode(&file), 0o600);
+    }
+
+    #[tokio::test]
+    async fn a_huge_or_oversized_ledger_file_is_refused_not_loaded() {
+        let (dir, ledger, _, tool) = rig();
+        let sub = dir.path().join("site-ledger");
+        std::fs::create_dir_all(&sub).unwrap();
+        // Over the size cap: refused before it is parsed (the file here is not even JSON).
+        let big = std::fs::File::create(sub.join("bot-a.json")).unwrap();
+        big.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(big);
+        let err = ledger.load("bot-a").map(|_| ()).unwrap_err().to_string();
+        assert!(err.contains("far larger"), "{err}");
+        assert!(run(&tool, "bot-a", json!({"action":"list"})).await.is_err());
+        // Another bot is not affected.
+        assert!(run(&tool, "bot-b", json!({"action":"list"})).await.is_ok());
+        // Within the size cap but with more sites than a ledger holds.
+        let sites: BTreeMap<String, Entry> = (0..=MAX_SITES)
+            .map(|i| {
+                let site = format!("s{i}.example");
+                let entry = Entry {
+                    site: site.clone(),
+                    state: SiteState::Candidate,
+                    evidence_url: None,
+                    note: None,
+                    account: None,
+                    updated_at_ms: 0,
+                };
+                (site, entry)
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&File { sites }).unwrap();
+        assert!(bytes.len() as u64 <= MAX_FILE_BYTES, "{}", bytes.len());
+        std::fs::write(sub.join("bot-a.json"), bytes).unwrap();
+        let err = ledger.load("bot-a").map(|_| ()).unwrap_err().to_string();
+        assert!(err.contains("more sites"), "{err}");
+        // A normal file still loads.
+        std::fs::write(sub.join("bot-a.json"), "{\"sites\":{}}").unwrap();
+        assert!(ledger.load("bot-a").unwrap().sites.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_list_offset_past_the_end_shows_nothing_and_does_not_overflow() {
+        let (_, _, _, tool) = rig();
+        run(
+            &tool,
+            "bot-a",
+            json!({"action":"set","site":"example.com","state":"candidate"}),
+        )
+        .await
+        .unwrap();
+        for offset in [5, usize::MAX] {
+            let out = run(&tool, "bot-a", json!({"action":"list","offset":offset}))
+                .await
+                .unwrap();
+            assert!(
+                !out.contains("example.com:") && !out.contains("more (offset"),
+                "{out}"
             );
         }
     }

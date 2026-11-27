@@ -282,15 +282,39 @@ fn secret_name(origin: &str, bot: &str, label: Option<&str>) -> Result<String, T
         })
         .take(host_cap)
         .collect();
-    let bot: String = bot
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(8)
-        .collect();
+    let bot = bot_tag(bot)?;
     Ok(match label {
         Some(l) => format!("login/{host}-{bot}-{l}"),
         None => format!("login/{host}-{bot}"),
     })
+}
+
+/// Length of [`bot_tag`].
+pub const BOT_TAG_LEN: usize = 10;
+
+/// The part of a secret name that tells bots apart: [`BOT_TAG_LEN`] characters of base32 from
+/// the SHA-256 of the WHOLE bot id (50 bits, so two bots never share a name in practice and
+/// the id cannot be read back from it). A prefix of the id would give `bot-aaaa-1111` and
+/// `bot-aaaa-2222` one namespace, and a made-up id such as `!!!` an empty one.
+///
+/// # Errors
+/// An empty (or blank) bot id.
+pub fn bot_tag(bot: &str) -> Result<String, ToolError> {
+    use sha2::{Digest, Sha256};
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    if bot.trim().is_empty() {
+        return Err(ToolError::Execution(
+            "a secret belongs to a bot; this call has no usable bot id".into(),
+        ));
+    }
+    let digest = Sha256::digest(bot.as_bytes());
+    let bits = u64::from_be_bytes(digest[..8].try_into().unwrap_or_default());
+    Ok((0..BOT_TAG_LEN)
+        .map(|i| {
+            let five = (bits >> (64 - 5 * (i + 1))) & 0x1f;
+            char::from(ALPHABET[usize::try_from(five).unwrap_or(0)])
+        })
+        .collect())
 }
 
 /// The host of a site address (`https://www.Example.com/x`, `example.com`) without a leading
@@ -518,7 +542,7 @@ impl Tool for AccountList {
                     .to_owned(),
             }));
         }
-        let offset = i.offset.unwrap_or(0);
+        let offset = i.offset.unwrap_or(0).min(list.len());
         let mut out =
             String::from("Your website accounts (passwords and values are never shown):\n");
         for a in list.iter().skip(offset).take(LIST_CAP) {
@@ -691,7 +715,7 @@ mod tests {
         let card = tool.approval_details(&c, &input).await.unwrap().unwrap();
         let out = tool.call(&c, input).await.unwrap();
         let text = format!("{out:?}");
-        let name = "login/example.com-botaaaa1";
+        let name = "login/example.com-kq5s3tajfu";
         let pw = secrets
             .resolve_value_for(name, Some("bot-aaaa-1111"))
             .unwrap();
@@ -725,7 +749,7 @@ mod tests {
         let tool = account_register_tool(Arc::clone(&secrets), AccountRegisterConfig::default());
         let input: Value = serde_json::from_str(IN).unwrap();
         tool.call(&ctx(Some("bot-aaaa-1111")), input).await.unwrap();
-        let name = "login/example.com-botaaaa1";
+        let name = "login/example.com-kq5s3tajfu";
         assert!(secrets.check_bot(name, Some("bot-aaaa-1111")).is_ok());
         assert!(secrets.check_bot(name, Some("bot-bbbb-2222")).is_err());
         assert!(secrets.check_bot(name, None).is_err());
@@ -782,7 +806,7 @@ mod tests {
         let c = ctx(Some("bot-aaaa-1111"));
         let input: Value = serde_json::from_str(IN).unwrap();
         reg.call(&c, input.clone()).await.unwrap();
-        let name = "login/example.com-botaaaa1";
+        let name = "login/example.com-kq5s3tajfu";
         // Stored before anything was typed, and flagged unused.
         let acct = secrets.accounts(Some("bot-aaaa-1111")).unwrap().remove(0);
         assert!(acct.has_value && acct.unused);
@@ -841,7 +865,7 @@ mod tests {
         tool.call(&c, first.clone()).await.unwrap();
         let out = format!("{:?}", tool.call(&c, second.clone()).await.unwrap());
         // The label is part of the secret name, so the entries never collide.
-        assert!(out.contains("login/example.com-botaaaa1-second"), "{out}");
+        assert!(out.contains("login/example.com-kq5s3tajfu-second"), "{out}");
         let names: Vec<String> = secrets
             .accounts(Some("bot-aaaa-1111"))
             .unwrap()
@@ -851,8 +875,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "login/example.com-botaaaa1",
-                "login/example.com-botaaaa1-second"
+                "login/example.com-kq5s3tajfu",
+                "login/example.com-kq5s3tajfu-second"
             ]
         );
         let labels: Vec<Option<String>> = secrets
@@ -871,13 +895,13 @@ mod tests {
                 .to_owned()
         };
         assert_ne!(
-            pw("login/example.com-botaaaa1"),
-            pw("login/example.com-botaaaa1-second")
+            pw("login/example.com-kq5s3tajfu"),
+            pw("login/example.com-kq5s3tajfu-second")
         );
         assert!(
             secrets
                 .check_browser(
-                    "login/example.com-botaaaa1-second",
+                    "login/example.com-kq5s3tajfu-second",
                     Some("https://example.com"),
                     Some("bot-aaaa-1111")
                 )
@@ -886,7 +910,7 @@ mod tests {
         assert!(
             secrets
                 .check_browser(
-                    "login/example.com-botaaaa1-second",
+                    "login/example.com-kq5s3tajfu-second",
                     Some("https://example.com"),
                     Some("bot-bbbb-2222")
                 )
@@ -942,7 +966,7 @@ mod tests {
                 .to_string();
             assert!(
                 err.contains("already have an account")
-                    && err.contains("login/example.com-botaaaa1"),
+                    && err.contains("login/example.com-kq5s3tajfu"),
                 "{err}"
             );
             // The approval card is refused too: the owner is not asked for a duplicate.
@@ -980,7 +1004,7 @@ mod tests {
         secrets
             .capture_secret(
                 &secret_store::NewCapture {
-                    name: "token/example.com-botaaaa1-api-key",
+                    name: "token/example.com-kq5s3tajfu-api-key",
                     site: "https://example.com",
                     what: "api key",
                     bot_id: "bot-aaaa-1111",
@@ -1023,6 +1047,15 @@ mod tests {
         // Paging past the first entries.
         let paged = format!("{:?}", list.call(&c, json!({"offset": 3})).await.unwrap());
         assert!(paged.contains("example"), "{paged}");
+        // An offset past the end (even a huge one) lists nothing and does not overflow.
+        let past = format!(
+            "{:?}",
+            list.call(&c, json!({"offset": usize::MAX})).await.unwrap()
+        );
+        assert!(
+            !past.contains("- login/") && !past.contains("more (offset"),
+            "{past}"
+        );
         assert!(list.call(&c, json!({"site":"not a site"})).await.is_err());
         // Another bot sees none of it.
         let other = format!(
@@ -1032,6 +1065,42 @@ mod tests {
                 .unwrap()
         );
         assert!(!other.contains("example.com"), "{other}");
+    }
+
+    #[test]
+    fn a_bot_tag_comes_from_the_whole_id_and_a_blank_id_has_none() {
+        // The algorithm is pinned: names already stored must keep resolving.
+        assert_eq!(bot_tag("bot-aaaa-1111").unwrap(), "kq5s3tajfu");
+        let tags: Vec<String> = [
+            "bot-aaaa-1111",
+            "bot-aaaa-2222",
+            "!!!",
+            "???",
+            "bot-aaaa-111",
+        ]
+        .iter()
+        .map(|b| bot_tag(b).unwrap())
+        .collect();
+        for (i, a) in tags.iter().enumerate() {
+            assert_eq!(a.len(), BOT_TAG_LEN);
+            assert!(
+                a.chars()
+                    .all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c))
+            );
+            assert!(tags[i + 1..].iter().all(|b| a != b), "{tags:?}");
+        }
+        for blank in ["", " ", "\t"] {
+            assert!(bot_tag(blank).is_err(), "{blank:?}");
+        }
+        // The longest name (host, label and tag all at their caps) still fits the store.
+        let long = secret_name(
+            "https://a-very-long-subdomain-name-for-one.docs.example-hosting.com",
+            "bot-aaaa-1111",
+            Some("sixteen-chars-ok"),
+        )
+        .unwrap();
+        assert!(long.len() <= 64, "{long}");
+        secret_store::validate_fill_name(&long).unwrap();
     }
 
     #[tokio::test]
@@ -1059,7 +1128,7 @@ mod tests {
         );
         assert!(
             out.contains("example.com: account_created")
-                && out.contains("login/example.com-botaaaa1"),
+                && out.contains("login/example.com-kq5s3tajfu"),
             "{out}"
         );
     }

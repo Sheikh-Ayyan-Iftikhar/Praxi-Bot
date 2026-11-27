@@ -36,6 +36,10 @@ const MAX_NAME_BYTES: usize = 64;
 // A bot signing up on many sites keeps one entry per account; 1024 leaves room for a long
 // registration task while the file and keychain stay small.
 const MAX_SECRETS: usize = 1024;
+/// Most entries one bot may make for itself (its own accounts and captured values). A bot
+/// that loops on sign-ups cannot fill the shared store for the others; `account_discard`
+/// frees room.
+pub const MAX_BOT_OWN_SECRETS: usize = 256;
 /// Longest value `capture_secret` stores (an API key or token, not a document).
 pub const MAX_CAPTURED_BYTES: usize = 4096;
 const MAX_ORIGINS: usize = 32;
@@ -1142,6 +1146,7 @@ impl FillSecrets {
         if meta.secrets.len() >= MAX_SECRETS {
             return Err(FillError::Invalid("too many fill secrets".into()));
         }
+        Self::check_bot_quota(&meta, new.bot_id)?;
         let before = meta.clone();
         self.store
             .set(&store_key(new.name), password.expose())
@@ -1232,6 +1237,9 @@ impl FillSecrets {
         if !replacing && meta.secrets.len() >= MAX_SECRETS {
             return Err(FillError::Invalid("too many fill secrets".into()));
         }
+        if !replacing {
+            Self::check_bot_quota(&meta, new.bot_id)?;
+        }
         let before = meta.clone();
         let previous = self.store.get(&store_key(new.name)).ok().flatten();
         self.store
@@ -1276,6 +1284,27 @@ impl FillSecrets {
         let present = self.present_in_store()?;
         Self::account_info(new.name, &entry, &present)
             .ok_or_else(|| unavailable("the value was not recorded"))
+    }
+
+    /// How many accounts and captured values `bot` made for itself.
+    fn bot_own_count(meta: &Meta, bot: &str) -> usize {
+        meta.secrets
+            .values()
+            .filter(|e| {
+                e.account
+                    .as_ref()
+                    .is_some_and(|a| a.created_by == "bot" && a.bot_ids.iter().any(|b| b == bot))
+            })
+            .count()
+    }
+
+    fn check_bot_quota(meta: &Meta, bot: &str) -> Result<(), FillError> {
+        if Self::bot_own_count(meta, bot) >= MAX_BOT_OWN_SECRETS {
+            return Err(FillError::Invalid(format!(
+                "this bot already holds {MAX_BOT_OWN_SECRETS} accounts and captured values of its own; account_discard removes ones it no longer needs"
+            )));
+        }
+        Ok(())
     }
 
     fn account_info(name: &str, e: &Entry, present: &BTreeSet<String>) -> Option<AccountInfo> {
@@ -2393,6 +2422,53 @@ mod tests {
             store.get(&store_key(pw)).unwrap().unwrap().expose(),
             "x-value-789"
         );
+    }
+
+    #[test]
+    fn one_bot_cannot_fill_the_store_with_its_own_entries() {
+        let (_, s) = svc();
+        let site = "https://example.com";
+        for i in 0..MAX_BOT_OWN_SECRETS {
+            let name = format!("token/example.com-aaaa1111-k{i}");
+            s.capture_secret(
+                &capture(&name, site, "bot-a"),
+                &SecretValue::new(format!("value-{i:04}-xyz")),
+            )
+            .unwrap();
+        }
+        // The next one, a capture or a registered account, is refused; nothing is stored.
+        let over = capture("token/example.com-aaaa1111-over", site, "bot-a");
+        let r = s.capture_secret(&over, &SecretValue::new("over-value-123"));
+        assert!(matches!(&r, Err(FillError::Invalid(m)) if m.contains("account_discard")));
+        assert!(!s.exists("token/example.com-aaaa1111-over"));
+        let r = s.register_account(&NewAccount {
+            name: "login/example.com-aaaa1111",
+            site,
+            login_id: "me",
+            email_account: None,
+            bot_id: "bot-a",
+            note: None,
+            label: None,
+            password_len: 20,
+            symbols: true,
+        });
+        assert!(matches!(r, Err(FillError::Invalid(_))));
+        // Rotating a value it already holds is not a new entry.
+        s.capture_secret(
+            &capture("token/example.com-aaaa1111-k0", site, "bot-a"),
+            &SecretValue::new("rotated-value-1"),
+        )
+        .unwrap();
+        // Another bot has its own allowance; discarding frees room for the first.
+        s.capture_secret(
+            &capture("token/example.com-bbbb2222-k0", site, "bot-b"),
+            &SecretValue::new("b-value-123456"),
+        )
+        .unwrap();
+        s.discard_account("token/example.com-aaaa1111-k1", Some("bot-a"))
+            .unwrap();
+        s.capture_secret(&over, &SecretValue::new("over-value-123"))
+            .unwrap();
     }
 
     #[test]

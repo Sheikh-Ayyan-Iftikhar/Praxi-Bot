@@ -21,6 +21,7 @@ use tool_registry::{ToolContext, ToolError, ToolOutput};
 use url::Url;
 
 use super::{BrowserTool, Op, Shared};
+use crate::account_register::bot_tag;
 use crate::fill_secret::refused;
 use crate::util::{exec_err, parse};
 
@@ -110,11 +111,7 @@ fn secret_name(
             }
         })
         .collect();
-    let bot: String = bot
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(8)
-        .collect();
+    let bot = bot_tag(bot)?;
     let tail = match label {
         Some(l) => format!("{bot}-{l}-{name}"),
         None => format!("{bot}-{name}"),
@@ -145,6 +142,15 @@ fn page_ok(frame: Option<String>, top: Option<String>) -> bool {
         return false;
     };
     frame == top && secure_origin(&frame)
+}
+
+/// The origin a capture is bound to: the frame's and the top page's origin, which must be
+/// one and the same verifiable site ([`page_ok`]), as the vault stores it. `None` otherwise.
+fn bound_origin(frame: Option<&str>, top: Option<&str>) -> Option<String> {
+    if !page_ok(frame.map(str::to_owned), top.map(str::to_owned)) {
+        return None;
+    }
+    canonical_origin(top?).ok()
 }
 
 fn secure_origin(origin: &str) -> bool {
@@ -235,12 +241,25 @@ impl BrowserTool {
             .await
             .map_err(exec_err)?;
         let value = SecretValue::new(read.value);
-        // `page_ok` held for these two; the stored origin is the one the browser reported.
-        let origin = read
-            .frame_origin
-            .as_deref()
-            .and_then(|o| canonical_origin(o).ok())
-            .ok_or_else(|| exec_err("the browser did not report the site of the element"))?;
+        // The binding is the TOP page's origin as it was at read time, and the frame that
+        // held the element must be that same origin. Checked again on what the browser
+        // returned (not only by `page_ok` inside the read), and against the page the browser
+        // is on NOW: a value read on one site is never kept for another.
+        let origin = bound_origin(read.frame_origin.as_deref(), read.top_origin.as_deref())
+            .ok_or_else(|| {
+                exec_err("the element is not on one verifiable site; nothing was kept")
+            })?;
+        let now = shared
+            .driver
+            .current_url()
+            .await
+            .and_then(|u| super::origin_of(&u))
+            .and_then(|o| canonical_origin(&o).ok());
+        if now.as_deref() != Some(origin.as_str()) {
+            return Err(exec_err(
+                "the page is not the site the value was read on any more; nothing was kept",
+            ));
+        }
         let secret = secret_name(&origin, bot, label.as_deref(), &name)?;
         secrets
             .capture_secret(
@@ -335,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn the_value_goes_page_to_vault_bound_to_bot_and_origin_and_the_model_gets_a_name() {
         let r = rig(Some(SITE), Some(SITE));
-        let name = "token/example.com-botaaaa1-api-key";
+        let name = "token/example.com-kq5s3tajfu-api-key";
         for input in [
             json!({"ref": "e9", "name": "api-key"}),
             json!({"selector": "#api-key", "name": "api-key"}),
@@ -489,8 +508,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "token/example.com-botaaaa1-api-key",
-                "token/example.com-botaaaa1-second-api-key"
+                "token/example.com-kq5s3tajfu-api-key",
+                "token/example.com-kq5s3tajfu-second-api-key"
             ]
         );
     }
@@ -498,7 +517,7 @@ mod tests {
     #[test]
     fn secret_names_are_legal_short_and_tell_sites_apart() {
         let n = secret_name("https://example.com", "bot-aaaa-1111", None, "api-key").unwrap();
-        assert_eq!(n, "token/example.com-botaaaa1-api-key");
+        assert_eq!(n, "token/example.com-kq5s3tajfu-api-key");
         secret_store::validate_fill_name(&n).unwrap();
         let l = secret_name(
             "https://example.com",
@@ -507,7 +526,7 @@ mod tests {
             "api-key",
         )
         .unwrap();
-        assert_eq!(l, "token/example.com-botaaaa1-second-api-key");
+        assert_eq!(l, "token/example.com-kq5s3tajfu-second-api-key");
         secret_store::validate_fill_name(&l).unwrap();
         // A long host is cut but keeps a hash of the whole origin.
         let long_a = "https://a-very-long-subdomain-name-for-one.docs.example-hosting.com";
@@ -532,6 +551,105 @@ mod tests {
         );
         assert_ne!(a, b);
         secret_store::validate_fill_name(&a).unwrap();
+    }
+
+    /// A value read on one site is never kept under another: the page the browser is on
+    /// after the read must still be the site the element was on.
+    #[tokio::test]
+    async fn a_page_that_moved_to_another_site_after_the_read_keeps_nothing() {
+        let r = rig(Some(SITE), Some(SITE));
+        *r.fake.url.lock() = Some("https://evil.example/collect".into());
+        let err = r
+            .tool
+            .call(&ctx(Some(BOT)), json!({"ref": "e9", "name": "api-key"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nothing was kept"), "{err}");
+        assert!(!err.contains(KEY));
+        assert_eq!(r.secrets.accounts(None).unwrap(), Vec::new());
+        // A browser that cannot say where it is keeps nothing either.
+        *r.fake.url.lock() = None;
+        assert!(
+            r.tool
+                .call(&ctx(Some(BOT)), json!({"ref": "e9", "name": "api-key"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(r.secrets.accounts(None).unwrap(), Vec::new());
+        // The entry that IS stored carries the site the page was on, in its name and binding.
+        *r.fake.url.lock() = Some(format!("{SITE}/settings/keys"));
+        r.tool
+            .call(&ctx(Some(BOT)), json!({"ref": "e9", "name": "api-key"}))
+            .await
+            .unwrap();
+        let acc = r.secrets.accounts(Some(BOT)).unwrap();
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc[0].site, SITE);
+        assert!(acc[0].name.starts_with("token/example.com-"), "{acc:?}");
+    }
+
+    #[test]
+    fn a_capture_binds_to_one_origin_the_frame_and_the_top_page_share() {
+        assert_eq!(
+            bound_origin(Some("https://example.com"), Some("https://example.com")).as_deref(),
+            Some("https://example.com")
+        );
+        // Default port and case do not make a second site.
+        assert_eq!(
+            bound_origin(Some("https://Example.com:443"), Some("https://example.com")).as_deref(),
+            Some("https://example.com")
+        );
+        for (frame, top) in [
+            (Some("https://evil.example"), Some("https://example.com")),
+            (Some("https://example.com"), Some("https://evil.example")),
+            (None, Some("https://example.com")),
+            (Some("https://example.com"), None),
+            (Some("http://example.com"), Some("http://example.com")),
+        ] {
+            assert_eq!(bound_origin(frame, top), None, "{frame:?} {top:?}");
+        }
+    }
+
+    #[test]
+    fn bots_get_their_own_namespace_from_the_whole_id() {
+        // The algorithm is pinned: names already stored must keep resolving.
+        assert_eq!(bot_tag(BOT).unwrap(), "kq5s3tajfu");
+        // Ids that share a prefix, or only symbols, no longer share (or lose) a namespace.
+        let a = secret_name(SITE, "bot-aaaa-1111", None, "api-key").unwrap();
+        let b = secret_name(SITE, "bot-aaaa-2222", None, "api-key").unwrap();
+        let c = secret_name(SITE, "!!!", None, "api-key").unwrap();
+        let d = secret_name(SITE, "???", None, "api-key").unwrap();
+        assert!(a != b && c != d && a != c, "{a} {b} {c} {d}");
+        for n in [&a, &b, &c, &d] {
+            secret_store::validate_fill_name(n).unwrap();
+        }
+        // No bot, or a blank one, makes no name.
+        for bot in ["", "   "] {
+            assert!(secret_name(SITE, bot, None, "api-key").is_err(), "{bot:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_bots_with_one_id_prefix_do_not_see_or_overwrite_each_other() {
+        let r = rig(Some(SITE), Some(SITE));
+        let input = json!({"ref": "e9", "name": "api-key"});
+        r.tool.call(&ctx(Some(BOT)), input.clone()).await.unwrap();
+        let other = "bot-aaaa-2222";
+        r.tool.call(&ctx(Some(other)), input).await.unwrap();
+        assert_eq!(r.secrets.accounts(Some(BOT)).unwrap().len(), 1);
+        assert_eq!(r.secrets.accounts(Some(other)).unwrap().len(), 1);
+        assert_ne!(
+            r.secrets.accounts(Some(BOT)).unwrap()[0].name,
+            r.secrets.accounts(Some(other)).unwrap()[0].name
+        );
+        // A blank bot id captures nothing.
+        assert!(
+            r.tool
+                .call(&ctx(Some("  ")), json!({"ref": "e9", "name": "api-key"}))
+                .await
+                .is_err()
+        );
     }
 
     #[test]
