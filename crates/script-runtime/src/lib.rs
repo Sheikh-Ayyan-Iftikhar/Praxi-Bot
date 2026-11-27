@@ -17,8 +17,9 @@
 //! return a.filter(x => x.score > 0.5).map(x => x.id);
 //! ```
 //!
-//! Hard limits ([`Limits`]): wall-clock timeout, memory, tool-call count and
-//! output size. Errors ([`ScriptError`]) carry the JS message, stack and line
+//! Hard limits ([`Limits`]): a CPU budget for the script's own computing, a
+//! separate bound on the time spent awaiting tool calls, memory, tool-call count
+//! and output size. Errors ([`ScriptError`]) carry the JS message, stack and line
 //! number so the model can fix its script.
 //!
 //! Note: `QuickJS` is single threaded and a busy loop occupies the polling
@@ -62,8 +63,14 @@ pub trait ScriptHost: Send + Sync {
 /// Hard resource limits for a single script run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
-    /// Wall-clock budget for the whole run (including awaited tool calls).
+    /// Budget for the script's OWN computing: wall-clock time minus the time spent awaiting
+    /// tool calls. A script that mostly waits for tools is not cut by this; a busy loop is.
     pub timeout: Duration,
+    /// Bound on the total time spent awaiting tool calls (calls that overlap count once).
+    /// A call still running when it is used up is dropped and the run fails with
+    /// [`ScriptError::ToolWaitExceeded`]. The whole run therefore lasts at most
+    /// `timeout + tool_wait`.
+    pub tool_wait: Duration,
     /// Maximum JS heap size in bytes.
     pub memory_bytes: usize,
     /// Maximum JS native stack size in bytes (guards against deep recursion).
@@ -79,6 +86,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(10),
+            // With the CPU budget this stays inside the agent loop's 120 s tool limit.
+            tool_wait: Duration::from_secs(100),
             memory_bytes: 32 * 1024 * 1024,
             max_stack_bytes: 512 * 1024,
             max_tool_calls: 50,
@@ -154,9 +163,12 @@ pub enum ScriptError {
     /// The script threw (including syntax errors).
     #[error("script error: {0}")]
     Js(JsError),
-    /// The wall-clock timeout elapsed.
-    #[error("script timed out after {0:?}")]
+    /// The script used up its CPU budget ([`Limits::timeout`]).
+    #[error("script timed out after {0:?} of its own computing")]
     Timeout(Duration),
+    /// The script waited too long for tool calls ([`Limits::tool_wait`]).
+    #[error("script waited more than {0:?} for tool calls")]
+    ToolWaitExceeded(Duration),
     /// The caller cancelled the run.
     #[error("script was cancelled")]
     Cancelled,
@@ -187,8 +199,47 @@ struct RunState {
     host: Arc<dyn ScriptHost>,
     calls_started: AtomicUsize,
     call_limit_hit: AtomicBool,
+    wait_limit_hit: AtomicBool,
+    clock: Arc<WaitClock>,
     records: Mutex<Vec<ToolCallRecord>>,
     logs: Mutex<LogBuffer>,
+}
+
+/// Time the script spends awaiting tool calls. Calls that overlap (`Promise.all`) count once.
+#[derive(Default)]
+struct WaitClock(Mutex<WaitInner>);
+
+#[derive(Default)]
+struct WaitInner {
+    done: Duration,
+    inflight: usize,
+    since: Option<Instant>,
+}
+
+impl WaitClock {
+    fn begin(&self) {
+        let mut g = self.0.lock();
+        if g.inflight == 0 {
+            g.since = Some(Instant::now());
+        }
+        g.inflight += 1;
+    }
+
+    fn end(&self) {
+        let mut g = self.0.lock();
+        g.inflight = g.inflight.saturating_sub(1);
+        if g.inflight == 0
+            && let Some(since) = g.since.take()
+        {
+            g.done += since.elapsed();
+        }
+    }
+
+    /// Total time awaited so far, a call still running included.
+    fn waited(&self) -> Duration {
+        let g = self.0.lock();
+        g.done + g.since.map_or(Duration::ZERO, |s| s.elapsed())
+    }
 }
 
 #[derive(Default)]
@@ -232,11 +283,35 @@ impl RunState {
             Err(e) => return json!({"err": format!("invalid tool input: {e}")}).to_string(),
         };
         let started = Instant::now();
-        let outcome = self.host.call_tool(&name, input.clone()).await;
+        // The time awaited here is not the script's own computing (see `Limits::timeout`),
+        // but it is bounded all the same.
+        let remaining = if self.wait_limit_hit.load(Ordering::SeqCst) {
+            Duration::ZERO
+        } else {
+            self.limits.tool_wait.saturating_sub(self.clock.waited())
+        };
+        let outcome = if remaining.is_zero() {
+            None
+        } else {
+            self.clock.begin();
+            let r = tokio::time::timeout(remaining, self.host.call_tool(&name, input.clone()))
+                .await
+                .ok();
+            self.clock.end();
+            r
+        };
         let duration = started.elapsed();
         let (reply, output, error) = match outcome {
-            Ok(v) => (json!({"ok": v}), Some(v), None),
-            Err(e) => (json!({"err": e}), None, Some(e)),
+            Some(Ok(v)) => (json!({"ok": v}), Some(v), None),
+            Some(Err(e)) => (json!({"err": e}), None, Some(e)),
+            None => {
+                self.wait_limit_hit.store(true, Ordering::SeqCst);
+                let e = format!(
+                    "tool wait budget used up (at most {:?} awaiting tools per run)",
+                    self.limits.tool_wait
+                );
+                (json!({"err": e}), None, Some(e))
+            }
         };
         self.records.lock().push(ToolCallRecord {
             name,
@@ -314,28 +389,21 @@ impl ScriptRuntime {
             return Err(ScriptError::Cancelled);
         }
         let started = Instant::now();
-        let deadline = started + limits.timeout;
+        let clock = Arc::new(WaitClock::default());
         let timed_out = Arc::new(AtomicBool::new(false));
 
         let rt = AsyncRuntime::new().map_err(|e| internal(&e))?;
         rt.set_memory_limit(limits.memory_bytes).await;
         rt.set_max_stack_size(limits.max_stack_bytes).await;
-        {
-            let flag = Arc::clone(&timed_out);
-            let interrupt_cancel = cancel.clone();
-            rt.set_interrupt_handler(Some(Box::new(move || {
-                if interrupt_cancel.is_cancelled() {
-                    return true;
-                }
-                if Instant::now() >= deadline {
-                    flag.store(true, Ordering::SeqCst);
-                    true
-                } else {
-                    false
-                }
-            })))
-            .await;
-        }
+        interrupt_on_budget(
+            &rt,
+            started,
+            limits.timeout,
+            Arc::clone(&clock),
+            Arc::clone(&timed_out),
+            cancel.clone(),
+        )
+        .await;
         let ctx = AsyncContext::custom::<(
             intrinsic::Eval,
             intrinsic::Json,
@@ -355,6 +423,8 @@ impl ScriptRuntime {
             host,
             calls_started: AtomicUsize::new(0),
             call_limit_hit: AtomicBool::new(false),
+            wait_limit_hit: AtomicBool::new(false),
+            clock,
             records: Mutex::new(Vec::new()),
             logs: Mutex::new(LogBuffer::default()),
         });
@@ -370,10 +440,15 @@ impl ScriptRuntime {
         let outcome = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ScriptError::Cancelled),
-            result = tokio::time::timeout(limits.timeout, work) => result,
+            // The absolute bound; each budget is enforced on its own inside.
+            result = tokio::time::timeout(limits.timeout + limits.tool_wait, work) => result,
         };
         let Ok(outcome) = outcome else {
-            return Err(ScriptError::Timeout(limits.timeout));
+            return Err(if state.wait_limit_hit.load(Ordering::SeqCst) {
+                ScriptError::ToolWaitExceeded(limits.tool_wait)
+            } else {
+                ScriptError::Timeout(limits.timeout)
+            });
         };
 
         if cancel.is_cancelled() {
@@ -386,6 +461,9 @@ impl ScriptRuntime {
         }
         if timed_out.load(Ordering::SeqCst) {
             return Err(ScriptError::Timeout(limits.timeout));
+        }
+        if state.wait_limit_hit.load(Ordering::SeqCst) {
+            return Err(ScriptError::ToolWaitExceeded(limits.tool_wait));
         }
         let oom = || ScriptError::MemoryLimitExceeded {
             limit_bytes: limits.memory_bytes,
@@ -412,6 +490,31 @@ impl ScriptRuntime {
             truncated: result_truncated || logs_truncated,
         })
     }
+}
+
+/// Stop the script when it is cancelled or has used its CPU budget: the wall time since
+/// `started` minus the time spent awaiting tools. The engine asks while JavaScript runs, never
+/// while a tool call is awaited.
+async fn interrupt_on_budget(
+    rt: &AsyncRuntime,
+    started: Instant,
+    budget: Duration,
+    clock: Arc<WaitClock>,
+    timed_out: Arc<AtomicBool>,
+    cancel: CancellationToken,
+) {
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        if started.elapsed().saturating_sub(clock.waited()) >= budget {
+            timed_out.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    })))
+    .await;
 }
 
 enum Failure {

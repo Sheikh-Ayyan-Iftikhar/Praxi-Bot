@@ -387,7 +387,7 @@ pub fn tool_with_control(
             "Run a short JavaScript program that calls several tools and returns one compact result. Use await tools.call(name, input) and return a value. Example: {\"code\":\"const r = await tools.call('fs_list',{path:'.'}); return r;\"}",
             json!({"type":"object","properties":{
                 "code":{"type":"string","description":"Body of an async function; must return a JSON value."},
-                "timeout":{"type":"integer","minimum":1,"description":"Seconds before the script is stopped."}
+                "timeout":{"type":"integer","minimum":1,"description":"Seconds of the script's own computing before it is stopped (time spent waiting for tool calls does not count; that wait has its own cap)."}
             },"required":["code"]}),
             Effect::Write,
             PermissionCategory::Script,
@@ -638,6 +638,59 @@ mod tests {
             "runtime was starved: {} ticks",
             ticks.load(std::sync::atomic::Ordering::SeqCst)
         );
+    }
+
+    /// A tool that takes `ms` milliseconds, like a page load or a mail wait.
+    struct Nap(ToolSpec);
+
+    #[async_trait]
+    impl Tool for Nap {
+        fn spec(&self) -> &ToolSpec {
+            &self.0
+        }
+        async fn call(&self, _c: &ToolContext, input: Value) -> Result<ToolOutput, ToolError> {
+            tokio::time::sleep(Duration::from_millis(input["ms"].as_u64().unwrap_or(0))).await;
+            Ok(ToolOutput::text("rested"))
+        }
+    }
+
+    #[tokio::test]
+    async fn time_spent_awaiting_a_tool_does_not_count_against_timeout() {
+        let (reg, _gate, _calls) = setup(vec![]);
+        let mut nap = spec(
+            "nap",
+            "d",
+            json!({"type":"object"}),
+            Effect::Read,
+            PermissionCategory::Fs,
+        );
+        nap.content = tool_registry::ContentClass::none();
+        reg.register(Arc::new(Nap(nap)));
+        // `timeout: 1` is one second of the script's own computing; the two calls take 1.6 s.
+        let out = reg
+            .get(SCRIPT_TOOL_NAME)
+            .unwrap()
+            .call(
+                &ToolContext::default(),
+                json!({"code": "await tools.call('nap', {ms: 800}); await tools.call('nap', {ms: 800}); let n = 0; for (let i = 0; i < 300000; i++) { n += i % 7; } return 'ok';", "timeout": 1}),
+            )
+            .await
+            .unwrap();
+        let ContentPart::Text { text } = &out.content[0] else {
+            panic!()
+        };
+        assert!(text.contains("\"result\":\"ok\""), "{text}");
+        // The script's own loop is still cut by that same cap.
+        let err = reg
+            .get(SCRIPT_TOOL_NAME)
+            .unwrap()
+            .call(
+                &ToolContext::default(),
+                json!({"code": "await tools.call('nap', {ms: 300}); while (true) {}", "timeout": 1}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("own computing"), "{err}");
     }
 
     #[tokio::test]

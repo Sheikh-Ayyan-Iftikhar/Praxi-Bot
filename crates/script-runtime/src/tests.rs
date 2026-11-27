@@ -335,24 +335,117 @@ async fn large_logs_are_truncated_with_marker() {
     assert!(out.logs.len() < 100);
 }
 
-#[tokio::test(start_paused = true)]
-async fn timeout_applies_while_awaiting_a_slow_tool() {
-    struct Slow;
-    #[async_trait]
-    impl ScriptHost for Slow {
-        async fn call_tool(&self, _: &str, _: Value) -> Result<Value, String> {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            Ok(Value::Null)
-        }
+/// A host whose `slow` tool sleeps for `input.ms` milliseconds.
+struct Sleepy;
+
+#[async_trait]
+impl ScriptHost for Sleepy {
+    async fn call_tool(&self, name: &str, input: Value) -> Result<Value, String> {
+        assert_eq!(name, "slow");
+        tokio::time::sleep(Duration::from_millis(input["ms"].as_u64().unwrap_or(0))).await;
+        Ok(json!("done"))
     }
+}
+
+#[tokio::test]
+async fn time_awaiting_tools_does_not_use_the_cpu_budget() {
+    // 500 ms of own computing allowed; the two tool calls alone take 800 ms. The loop after
+    // them makes the engine ask whether the budget is used up while the wait is behind it.
     let limits = Limits {
-        timeout: Duration::from_millis(200),
+        timeout: Duration::from_millis(500),
+        tool_wait: Duration::from_secs(5),
         ..Limits::default()
     };
-    let err = ScriptRuntime::run("return await tools.call('x', {});", Arc::new(Slow), limits)
-        .await
-        .unwrap_err();
+    let out = ScriptRuntime::run(
+        "const a = await tools.call('slow', {ms: 400}); const b = await tools.call('slow', {ms: 400}); let n = 0; for (let i = 0; i < 300000; i++) { n += i % 7; } return [a, b, n > 0];",
+        Arc::new(Sleepy),
+        limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.result, json!(["done", "done", true]));
+    assert!(
+        out.duration >= Duration::from_millis(800),
+        "{:?}",
+        out.duration
+    );
+    assert_eq!(out.tool_calls.len(), 2);
+}
+
+#[tokio::test]
+async fn a_busy_loop_after_waiting_is_still_cut_by_the_cpu_budget() {
+    let limits = Limits {
+        timeout: Duration::from_millis(300),
+        tool_wait: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let started = std::time::Instant::now();
+    let err = ScriptRuntime::run(
+        "await tools.call('slow', {ms: 400}); while (true) {}",
+        Arc::new(Sleepy),
+        limits,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(err, ScriptError::Timeout(_)), "{err:?}");
+    // The wait did not count (about 400 + 300 ms), and the loop did not run for ever.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_tools_is_bounded_by_the_wait_cap() {
+    let limits = Limits {
+        timeout: Duration::from_secs(5),
+        tool_wait: Duration::from_secs(2),
+        ..Limits::default()
+    };
+    let err = ScriptRuntime::run(
+        "return await tools.call('slow', {ms: 30000});",
+        Arc::new(Sleepy),
+        limits,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ScriptError::ToolWaitExceeded(_)), "{err:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_script_that_catches_the_wait_cap_still_fails_and_starts_no_more_calls() {
+    let limits = Limits {
+        timeout: Duration::from_secs(5),
+        tool_wait: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let err = ScriptRuntime::run(
+        "let n = 0; for (let i = 0; i < 5; i++) { try { await tools.call('slow', {ms: 30000}); } catch (e) { n++; } } return n;",
+        Arc::new(Sleepy),
+        limits,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ScriptError::ToolWaitExceeded(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn calls_that_overlap_wait_once() {
+    let limits = Limits {
+        timeout: Duration::from_secs(5),
+        tool_wait: Duration::from_millis(900),
+        ..Limits::default()
+    };
+    // Three 400 ms calls in parallel: 400 ms of waiting, not 1200 ms.
+    let out = ScriptRuntime::run(
+        "return await Promise.all([1,2,3].map(() => tools.call('slow', {ms: 400})));",
+        Arc::new(Sleepy),
+        limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.result, json!(["done", "done", "done"]));
 }
 
 #[tokio::test]
